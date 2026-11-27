@@ -12,6 +12,15 @@ import '../recording/recording_page.dart';
 
 /// Idle screen: pure black backdrop, a centered letterboxed video (like a
 /// gallery player), and one large call to action.
+///
+/// Web autoplay policy: a video may only autoplay without a user gesture when
+/// it is muted. `PlayerConfiguration(muted: true)` makes media_kit create the
+/// underlying `<video>` element already muted. We deliberately NEVER call
+/// `setVolume` here — media_kit's WebPlayer.setVolume explicitly unmutes the
+/// element before setting the volume, which would break autoplay again.
+///
+/// Any playback failure degrades silently to a static cover. Player errors are
+/// never rendered as error text in the UI.
 class IdlePage extends StatefulWidget {
   const IdlePage({super.key});
 
@@ -24,9 +33,8 @@ class _IdlePageState extends State<IdlePage> {
   VideoController? _controller;
   StreamSubscription<String>? _errorSubscription;
   IdleVideoConfig? _config;
-  String? _error;
   bool _ready = false;
-  bool _initializing = true;
+  bool _videoFailed = false;
 
   @override
   void initState() {
@@ -44,8 +52,7 @@ class _IdlePageState extends State<IdlePage> {
   Future<void> _initialize() async {
     if (mounted) {
       setState(() {
-        _initializing = true;
-        _error = null;
+        _videoFailed = false;
         _ready = false;
       });
     }
@@ -54,17 +61,12 @@ class _IdlePageState extends State<IdlePage> {
     if (!mounted) return;
     _config = config;
 
-    // Fail fast with a readable message when the bundled asset is missing.
+    // Missing bundled asset: degrade silently instead of showing an error card.
     if (config.isAsset) {
       try {
         await rootBundle.load(config.value);
       } catch (_) {
-        if (!mounted) return;
-        setState(() {
-          _initializing = false;
-          _error = '待机视频缺失：${config.value}\n已使用渐变背景，请替换 assets/idle/idle_loop.mp4 '
-              '或修改 config/idle_video.json';
-        });
+        _degradeSilently();
         return;
       }
     }
@@ -72,20 +74,26 @@ class _IdlePageState extends State<IdlePage> {
     await _errorSubscription?.cancel();
     await _player?.dispose();
 
+    Player? player;
     try {
-      final Player player = Player();
+      // `muted: true` sets <video muted> at element creation, BEFORE play().
+      player = Player(configuration: const PlayerConfiguration(muted: true));
       final VideoController controller = VideoController(player);
-      _errorSubscription = player.stream.error.listen((String message) {
-        if (!mounted) return;
-        setState(() {
-          _ready = false;
-          _error = '待机视频播放失败：$message';
-        });
-      });
 
-      await player.setVolume(0);
+      // Playback errors are used ONLY to switch to the static cover.
+      // They must never be surfaced as an error message in the UI.
+      _errorSubscription = player.stream.error.listen((_) => _degradeSilently());
+
       await player.setPlaylistMode(PlaylistMode.loop);
-      await player.open(Media(config.uri), play: true);
+      await player.open(Media(config.uri), play: false);
+      try {
+        await player.play();
+      } catch (_) {
+        // Swallow play() exceptions; the error stream above handles fallback.
+        _degradeSilently();
+        await player.dispose();
+        return;
+      }
 
       if (!mounted) {
         await player.dispose();
@@ -95,19 +103,28 @@ class _IdlePageState extends State<IdlePage> {
         _player = player;
         _controller = controller;
         _ready = true;
-        _initializing = false;
       });
-    } catch (error) {
-      if (!mounted) return;
-      setState(() {
-        _initializing = false;
-        _error = '待机视频初始化失败：$error';
-      });
+    } catch (_) {
+      await player?.dispose();
+      _degradeSilently();
     }
   }
 
+  /// Hide the video and show a static cover, without any visible error text.
+  void _degradeSilently() {
+    if (!mounted) return;
+    setState(() {
+      _ready = false;
+      _videoFailed = true;
+    });
+  }
+
   Future<void> _startRecording() async {
-    await _player?.pause();
+    try {
+      await _player?.pause();
+    } catch (_) {
+      // A pause/play race must never surface an error to the user.
+    }
     if (!mounted) return;
     final String? savedPath = await Navigator.of(context).push<String>(
       MaterialPageRoute<String>(builder: (_) => const RecordingPage()),
@@ -118,7 +135,11 @@ class _IdlePageState extends State<IdlePage> {
         SnackBar(content: Text('录音已保存至：$savedPath')),
       );
     }
-    await _player?.play();
+    try {
+      await _player?.play();
+    } catch (_) {
+      _degradeSilently();
+    }
   }
 
   /// The video is shown at its natural aspect ratio, so a 90° override needs a
@@ -156,16 +177,7 @@ class _IdlePageState extends State<IdlePage> {
             ),
             Padding(
               padding: const EdgeInsets.fromLTRB(24, 8, 24, 16),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: <Widget>[
-                  if (_error != null) ...<Widget>[
-                    _buildErrorCard(),
-                    const SizedBox(height: 12),
-                  ],
-                  _buildStartButton(),
-                ],
-              ),
+              child: _buildStartButton(),
             ),
           ],
         ),
@@ -174,7 +186,7 @@ class _IdlePageState extends State<IdlePage> {
   }
 
   Widget _buildVideoArea() {
-    if (_ready && _controller != null && _error == null) {
+    if (_ready && !_videoFailed && _controller != null) {
       final Video video = Video(
         controller: _controller!,
         fit: BoxFit.contain,
@@ -185,7 +197,7 @@ class _IdlePageState extends State<IdlePage> {
       final int turns = _config?.quarterTurns ?? 0;
       return turns == 0 ? video : RotatedBox(quarterTurns: turns, child: video);
     }
-    return const _GradientFallback();
+    return const _IdleCover();
   }
 
   Widget _buildHeader() {
@@ -228,34 +240,6 @@ class _IdlePageState extends State<IdlePage> {
     );
   }
 
-  Widget _buildErrorCard() {
-    return Container(
-      padding: const EdgeInsets.fromLTRB(14, 12, 8, 12),
-      decoration: BoxDecoration(
-        color: const Color(0xFF3A2A12).withValues(alpha: 0.85),
-        borderRadius: BorderRadius.circular(14),
-        border: Border.all(color: const Color(0xFFE0A33E).withValues(alpha: 0.5)),
-      ),
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: <Widget>[
-          const Icon(Icons.warning_amber_rounded, color: Color(0xFFE0A33E), size: 20),
-          const SizedBox(width: 10),
-          Expanded(
-            child: Text(
-              _error!,
-              style: const TextStyle(fontSize: 12.5, height: 1.45, color: Color(0xFFF3DCB8)),
-            ),
-          ),
-          TextButton(
-            onPressed: _initializing ? null : _initialize,
-            child: const Text('重试'),
-          ),
-        ],
-      ),
-    );
-  }
-
   Widget _buildStartButton() {
     return Center(
       child: ConstrainedBox(
@@ -281,15 +265,10 @@ class _IdlePageState extends State<IdlePage> {
               ),
             ),
             const SizedBox(height: 10),
-            Text(
-              _initializing
-                  ? '正在准备待机视频…'
-                  : '视频静音循环播放，开始录音后暂停',
+            const Text(
+              '点击开始录音，实时生成字幕与翻译',
               textAlign: TextAlign.center,
-              style: TextStyle(
-                fontSize: 12,
-                color: Colors.white.withValues(alpha: 0.55),
-              ),
+              style: TextStyle(fontSize: 12, color: Colors.white54),
             ),
           ],
         ),
@@ -298,17 +277,57 @@ class _IdlePageState extends State<IdlePage> {
   }
 }
 
-class _GradientFallback extends StatelessWidget {
-  const _GradientFallback();
+/// Static poster shown while the video is unavailable or when the browser
+/// refuses autoplay. Purely decorative — no error text, no retry button.
+class _IdleCover extends StatelessWidget {
+  const _IdleCover();
 
   @override
   Widget build(BuildContext context) {
-    return const DecoratedBox(
-      decoration: BoxDecoration(
+    return DecoratedBox(
+      decoration: const BoxDecoration(
         gradient: RadialGradient(
           center: Alignment(-0.35, -0.45),
           radius: 1.15,
           colors: <Color>[Color(0xFF12333A), Color(0xFF081418), Color(0xFF030608)],
+        ),
+      ),
+      child: Center(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: <Widget>[
+            Container(
+              width: 76,
+              height: 76,
+              decoration: BoxDecoration(
+                shape: BoxShape.circle,
+                color: Colors.white.withValues(alpha: 0.05),
+                border: Border.all(color: AppTheme.accent.withValues(alpha: 0.45)),
+              ),
+              child: const Icon(
+                Icons.graphic_eq_rounded,
+                size: 36,
+                color: AppTheme.accent,
+              ),
+            ),
+            const SizedBox(height: 16),
+            Text(
+              kAppName,
+              style: TextStyle(
+                fontSize: 17,
+                fontWeight: FontWeight.w600,
+                color: Colors.white.withValues(alpha: 0.85),
+              ),
+            ),
+            const SizedBox(height: 6),
+            Text(
+              '轻触下方按钮，开始实时速记',
+              style: TextStyle(
+                fontSize: 12,
+                color: Colors.white.withValues(alpha: 0.5),
+              ),
+            ),
+          ],
         ),
       ),
     );

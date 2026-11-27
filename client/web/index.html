@@ -31,6 +31,31 @@
 
   <title>classroom_notes</title>
   <link rel="manifest" href="manifest.json">
+
+  <!--
+    Browser autoplay policy: a <video> may only autoplay without a user
+    gesture while muted. media_kit creates its HTMLVideoElement internally,
+    so this guard forces muted/volume=0 on every play() call BEFORE the
+    native play() runs (covers iOS Safari and mobile Chrome).
+    Playback failures are handled silently in idle_page.dart.
+  -->
+  <script>
+    (function () {
+      if (typeof HTMLVideoElement === 'undefined') return;
+      var nativePlay = HTMLVideoElement.prototype.play ||
+                       HTMLMediaElement.prototype.play;
+      HTMLVideoElement.prototype.play = function () {
+        try {
+          this.muted = true;
+          this.volume = 0;
+          this.playsInline = true;
+          this.setAttribute('muted', '');
+          this.setAttribute('playsinline', '');
+        } catch (e) {}
+        return nativePlay.apply(this, arguments);
+      };
+    })();
+  </script>
 </head>
 <body>
   <!--

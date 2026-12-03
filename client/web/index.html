@@ -33,14 +33,59 @@
   <link rel="manifest" href="manifest.json">
 
   <!--
-    Browser autoplay policy: a <video> may only autoplay without a user
-    gesture while muted. media_kit creates its HTMLVideoElement internally,
-    so this guard forces muted/volume=0 on every play() call BEFORE the
-    native play() runs (covers iOS Safari and mobile Chrome).
-    Playback failures are handled silently in idle_page.dart.
+    Browser autoplay / WeChat protection for the decorative idle video.
+
+    * WeChat's in-app browser (MicroMessenger) blocks autoplay most strictly,
+      so we expose a flag that idle_page.dart reads to skip creating the video
+      entirely (a static dark-gradient cover is shown instead).
+    * A DOM-level `error` capture listener hides any <video>/<source>/<audio>
+      that fails to load, revealing the cover underneath instead of a black
+      frame or an error popup. `error` does not bubble, hence capture=true.
+    * The play() guard forces muted/volume=0/playsinline BEFORE the native
+      play() runs, and swallows autoplay rejections so a NotAllowedError /
+      AbortError can never surface as a global error in strict WebViews.
   -->
   <script>
     (function () {
+      var ua = navigator.userAgent || '';
+      var isWechat = /MicroMessenger/i.test(ua);
+
+      // Read by lib/core/wechat_env_web.dart (conditional import).
+      window.__CLASSROOM_IS_WECHAT__ = isWechat;
+      if (isWechat) {
+        document.documentElement.classList.add('is-wechat');
+      }
+
+      // CSS backstop: even if a video slips through in WeChat, never let it
+      // paint a black frame. The Flutter cover is drawn underneath in Dart.
+      try {
+        var style = document.createElement('style');
+        style.textContent =
+          'html.is-wechat video{visibility:hidden!important;opacity:0!important}';
+        (document.head || document.documentElement).appendChild(style);
+      } catch (e) {}
+
+      // DOM onError backstop for media elements (capture: error doesn't bubble).
+      document.addEventListener('error', function (evt) {
+        var el = evt.target;
+        if (!el || !el.tagName) return;
+        var tag = el.tagName.toUpperCase();
+        if (tag === 'VIDEO' || tag === 'SOURCE' || tag === 'AUDIO') {
+          try {
+            el.style.setProperty('visibility', 'hidden', 'important');
+            el.style.setProperty('opacity', '0', 'important');
+          } catch (e) {}
+        }
+      }, true);
+
+      // Swallow autoplay-related unhandled rejections (strict WebViews).
+      window.addEventListener('unhandledrejection', function (evt) {
+        var r = evt.reason;
+        if (r && (r.name === 'NotAllowedError' || r.name === 'AbortError')) {
+          try { evt.preventDefault(); } catch (e) {}
+        }
+      });
+
       if (typeof HTMLVideoElement === 'undefined') return;
       var nativePlay = HTMLVideoElement.prototype.play ||
                        HTMLMediaElement.prototype.play;
@@ -52,7 +97,17 @@
           this.setAttribute('muted', '');
           this.setAttribute('playsinline', '');
         } catch (e) {}
-        return nativePlay.apply(this, arguments);
+        try {
+          var result = nativePlay.apply(this, arguments);
+          if (result && typeof result.catch === 'function') {
+            // Autoplay rejection must not become a visible error / black screen.
+            return result.catch(function () {});
+          }
+          return result;
+        } catch (e) {
+          // Some WeChat versions throw synchronously from play().
+          return Promise.resolve();
+        }
       };
     })();
   </script>

@@ -8,19 +8,30 @@ import 'package:media_kit_video/media_kit_video.dart';
 import '../../config/idle_video_config.dart';
 import '../../core/app_config.dart';
 import '../../core/app_theme.dart';
+import '../../core/wechat_env_stub.dart'
+    if (dart.library.js_interop) '../../core/wechat_env_web.dart';
 import '../recording/recording_page.dart';
 
-/// Idle screen: pure black backdrop, a centered letterboxed video (like a
-/// gallery player), and one large call to action.
+/// Idle screen: a dark backdrop, a centered letterboxed video (like a gallery
+/// player), and one large call to action that is ALWAYS visible and tappable.
 ///
-/// Web autoplay policy: a video may only autoplay without a user gesture when
-/// it is muted. `PlayerConfiguration(muted: true)` makes media_kit create the
-/// underlying `<video>` element already muted. We deliberately NEVER call
-/// `setVolume` here — media_kit's WebPlayer.setVolume explicitly unmutes the
-/// element before setting the volume, which would break autoplay again.
+/// Degradation strategy (ordered from strictest to normal browsers):
 ///
-/// Any playback failure degrades silently to a static cover. Player errors are
-/// never rendered as error text in the UI.
+///  1. **WeChat in-app browser** (`MicroMessenger` in the UA): we never create
+///     a [Player] at all, so there is no `<video>` element, no `play()` call and
+///     no autoplay rejection. The static cover is shown from the first frame.
+///  2. **Any playback / load error**: `player.stream.error` (media_kit's
+///     equivalent of a video `onError`) and `web/index.html`'s DOM `error`
+///     capture listener both hide the video. No error text is ever rendered.
+///  3. **Normal browsers**: `PlayerConfiguration(muted: true)` makes media_kit
+///     create the `<video>` element already muted BEFORE `play()`. We deliberately
+///     NEVER call `setVolume` — media_kit's WebPlayer.setVolume explicitly
+///     unmutes the element first, which would break autoplay again.
+///
+/// The static cover is the bottom layer of a [Stack], so hiding/removing the
+/// video simply reveals the dark gradient beneath it: no black frame, no popup.
+/// The bottom "开始录音" button lives in its own fixed [Padding] outside the
+/// video area, so it is unaffected by any video state.
 class IdlePage extends StatefulWidget {
   const IdlePage({super.key});
 
@@ -36,9 +47,18 @@ class _IdlePageState extends State<IdlePage> {
   bool _ready = false;
   bool _videoFailed = false;
 
+  /// True inside WeChat's built-in browser. In that case no player is created.
+  bool _isWechat = false;
+
   @override
   void initState() {
     super.initState();
+    _isWechat = isWechatBrowser();
+    if (_isWechat) {
+      // Hard bypass: no <video>, no play(), no autoplay DOMException.
+      // The cover is already the bottom layer of the Stack — nothing to set up.
+      return;
+    }
     unawaited(_initialize());
   }
 
@@ -80,7 +100,7 @@ class _IdlePageState extends State<IdlePage> {
       player = Player(configuration: const PlayerConfiguration(muted: true));
       final VideoController controller = VideoController(player);
 
-      // Playback errors are used ONLY to switch to the static cover.
+      // Playback / load errors are used ONLY to reveal the static cover.
       // They must never be surfaced as an error message in the UI.
       _errorSubscription = player.stream.error.listen((_) => _degradeSilently());
 
@@ -110,7 +130,7 @@ class _IdlePageState extends State<IdlePage> {
     }
   }
 
-  /// Hide the video and show a static cover, without any visible error text.
+  /// Hide the video and reveal the static cover, without any visible error text.
   void _degradeSilently() {
     if (!mounted) return;
     setState(() {
@@ -120,6 +140,9 @@ class _IdlePageState extends State<IdlePage> {
   }
 
   Future<void> _startRecording() async {
+    // In WeChat (and on any failure) _player is null: all calls are no-ops, so
+    // the button still navigates to the recorder. This is the core feature and
+    // it must never depend on the decorative video.
     try {
       await _player?.pause();
     } catch (_) {
@@ -175,6 +198,7 @@ class _IdlePageState extends State<IdlePage> {
                 ),
               ),
             ),
+            // Fixed, independent of the video area — always visible & tappable.
             Padding(
               padding: const EdgeInsets.fromLTRB(24, 8, 24, 16),
               child: _buildStartButton(),
@@ -186,18 +210,30 @@ class _IdlePageState extends State<IdlePage> {
   }
 
   Widget _buildVideoArea() {
-    if (_ready && !_videoFailed && _controller != null) {
-      final Video video = Video(
-        controller: _controller!,
-        fit: BoxFit.contain,
-        fill: Colors.black,
-        controls: NoVideoControls,
-        wakelock: false,
-      );
-      final int turns = _config?.quarterTurns ?? 0;
-      return turns == 0 ? video : RotatedBox(quarterTurns: turns, child: video);
-    }
-    return const _IdleCover();
+    final bool showVideo =
+        !_isWechat && _ready && !_videoFailed && _controller != null;
+    // Bottom layer is ALWAYS the static dark-gradient cover. If the video is
+    // absent (WeChat), still loading, or hidden by an error, the cover simply
+    // shows through — no black frame and no red error card.
+    return Stack(
+      fit: StackFit.expand,
+      children: <Widget>[
+        const _IdleCover(),
+        if (showVideo) _buildVideoWidget(),
+      ],
+    );
+  }
+
+  Widget _buildVideoWidget() {
+    final Video video = Video(
+      controller: _controller!,
+      fit: BoxFit.contain,
+      fill: Colors.black,
+      controls: NoVideoControls,
+      wakelock: false,
+    );
+    final int turns = _config?.quarterTurns ?? 0;
+    return turns == 0 ? video : RotatedBox(quarterTurns: turns, child: video);
   }
 
   Widget _buildHeader() {
@@ -277,8 +313,8 @@ class _IdlePageState extends State<IdlePage> {
   }
 }
 
-/// Static poster shown while the video is unavailable or when the browser
-/// refuses autoplay. Purely decorative — no error text, no retry button.
+/// Static poster shown in WeChat, while the video is unavailable, or when the
+/// browser refuses autoplay. Purely decorative — no error text, no retry button.
 class _IdleCover extends StatelessWidget {
   const _IdleCover();
 

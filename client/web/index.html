@@ -1,19 +1,6 @@
 <!DOCTYPE html>
 <html>
 <head>
-  <!--
-    If you are serving your web app in a path other than the root, change the
-    href value below to reflect the base path you are serving from.
-
-    The path provided below has to start and end with a slash "/" in order for
-    it to work correctly.
-
-    For more details:
-    * https://developer.mozilla.org/en-US/docs/Web/HTML/Element/base
-
-    This is a placeholder for base href that will be replaced by the value of
-    the `--base-href` argument provided to `flutter build`.
-  -->
   <base href="$FLUTTER_BASE_HREF">
 
   <meta charset="UTF-8">
@@ -33,17 +20,17 @@
   <link rel="manifest" href="manifest.json">
 
   <!--
-    Browser autoplay / WeChat protection for the decorative idle video.
+    Autoplay / WeChat protection for the decorative idle video.
 
-    * WeChat's in-app browser (MicroMessenger) blocks autoplay most strictly,
-      so we expose a flag that idle_page.dart reads to skip creating the video
-      entirely (a static dark-gradient cover is shown instead).
-    * A DOM-level `error` capture listener hides any <video>/<source>/<audio>
-      that fails to load, revealing the cover underneath instead of a black
-      frame or an error popup. `error` does not bubble, hence capture=true.
-    * The play() guard forces muted/volume=0/playsinline BEFORE the native
-      play() runs, and swallows autoplay rejections so a NotAllowedError /
-      AbortError can never surface as a global error in strict WebViews.
+    * WeChat (MicroMessenger): idle_page.dart creates NO player at all, and the
+      CSS below hides any stray <video>. A static dark-gradient cover is shown.
+    * Normal browsers: the <video> element is ALWAYS kept visible. If muted
+      autoplay is blocked, idle_page.dart shows a centered "点击播放" overlay
+      on top of the (paused) video instead of hiding it. A real user tap then
+      starts playback.
+    * play() is wrapped to force muted / volume=0 / playsinline BEFORE the
+      native call, and to swallow NotAllowedError / AbortError so a rejected
+      autoplay can never surface as a red error or a global rejection.
   -->
   <script>
     (function () {
@@ -56,8 +43,8 @@
         document.documentElement.classList.add('is-wechat');
       }
 
-      // CSS backstop: even if a video slips through in WeChat, never let it
-      // paint a black frame. The Flutter cover is drawn underneath in Dart.
+      // WeChat-only CSS backstop. Normal browsers MUST keep the video element
+      // visible so the tap-to-play overlay has a (paused) frame to sit on.
       try {
         var style = document.createElement('style');
         style.textContent =
@@ -65,23 +52,30 @@
         (document.head || document.documentElement).appendChild(style);
       } catch (e) {}
 
-      // DOM onError backstop for media elements (capture: error doesn't bubble).
+      // A genuine media load error is recorded, but the element is NEVER
+      // hidden in normal browsers (that is what made the video disappear on
+      // desktop). Only WeChat hides it. Dart may still fall back to the cover
+      // for a real decode/source failure via player.stream.error.
       document.addEventListener('error', function (evt) {
         var el = evt.target;
         if (!el || !el.tagName) return;
         var tag = el.tagName.toUpperCase();
         if (tag === 'VIDEO' || tag === 'SOURCE' || tag === 'AUDIO') {
-          try {
-            el.style.setProperty('visibility', 'hidden', 'important');
-            el.style.setProperty('opacity', '0', 'important');
-          } catch (e) {}
+          try { window.__CLASSROOM_MEDIA_ERROR__ = true; } catch (e) {}
+          if (isWechat) {
+            try {
+              el.style.setProperty('visibility', 'hidden', 'important');
+              el.style.setProperty('opacity', '0', 'important');
+            } catch (e) {}
+          }
         }
       }, true);
 
       // Swallow autoplay-related unhandled rejections (strict WebViews).
       window.addEventListener('unhandledrejection', function (evt) {
         var r = evt.reason;
-        if (r && (r.name === 'NotAllowedError' || r.name === 'AbortError')) {
+        if (r && (r.name === 'NotAllowedError' || r.name === 'AbortError' ||
+                  r.name === 'NotSupportedError')) {
           try { evt.preventDefault(); } catch (e) {}
         }
       });
@@ -90,6 +84,8 @@
       var nativePlay = HTMLVideoElement.prototype.play ||
                        HTMLMediaElement.prototype.play;
       HTMLVideoElement.prototype.play = function () {
+        // Muted autoplay is the only autoplay browsers allow without a user
+        // gesture. Force it on EVERY play() call (also covers tap-to-resume).
         try {
           this.muted = true;
           this.volume = 0;
@@ -99,13 +95,21 @@
         } catch (e) {}
         try {
           var result = nativePlay.apply(this, arguments);
-          if (result && typeof result.catch === 'function') {
-            // Autoplay rejection must not become a visible error / black screen.
-            return result.catch(function () {});
+          if (result && typeof result.then === 'function') {
+            return result.then(function (v) {
+              window.__CLASSROOM_AUTOPLAY_BLOCKED__ = false;
+              return v;
+            }, function () {
+              // Autoplay blocked: swallow the rejection, record the state,
+              // and let Dart show the tap-to-play overlay. Video stays visible.
+              window.__CLASSROOM_AUTOPLAY_BLOCKED__ = true;
+              return undefined;
+            });
           }
           return result;
         } catch (e) {
-          // Some WeChat versions throw synchronously from play().
+          // Some WebViews throw synchronously from play().
+          window.__CLASSROOM_AUTOPLAY_BLOCKED__ = true;
           return Promise.resolve();
         }
       };
@@ -113,14 +117,6 @@
   </script>
 </head>
 <body>
-  <!--
-    You can customize the "flutter_bootstrap.js" script.
-    This is useful to provide a custom configuration to the Flutter loader
-    or to give the user feedback during the initialization process.
-
-    For more details:
-    * https://docs.flutter.dev/platform-integration/web/initialization
-  -->
   <script src="flutter_bootstrap.js" async></script>
 </body>
 </html>
